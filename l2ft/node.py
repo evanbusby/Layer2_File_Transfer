@@ -16,11 +16,14 @@
 # ==============================================================================
 
 import queue
+import random
+import struct
 import threading
 import time
 from dataclasses import dataclass
 
 from . import protocol as P
+from .session import Receiver, Sender
 
 BROADCAST = "ff:ff:ff:ff:ff:ff"
 
@@ -34,11 +37,12 @@ class Peer:
 
 
 class Node:
-    def __init__(self, radio, nickname, download_dir="."):
+    def __init__(self, radio, nickname, download_dir=".", accept_mode="always"):
         self.radio = radio
         self.mac = radio.mac
         self.nickname = nickname
         self.download_dir = download_dir
+        self.accept_mode = accept_mode   # "always", "never" or "ask"
         self.peers = {}        # mac -> Peer
         self.sessions = {}     # session id -> Session
         self.inbox = queue.Queue()
@@ -97,6 +101,11 @@ class Node:
                 next_hello = now + P.HELLO_INTERVAL
             self.peers = {mac: p for mac, p in self.peers.items()
                           if now - p.last_seen <= P.PEER_EXPIRY}
+            for session in list(self.sessions.values()):
+                if not session.done.is_set():
+                    session.tick(now)
+                elif now >= session.remove_at:
+                    del self.sessions[session.id]
 
     def _on_frame(self, data, src, dst, rssi, now):
         if dst not in (self.mac, BROADCAST):
@@ -112,7 +121,47 @@ class Node:
         session = self.sessions.get(frame.session)
         if session is not None and session.peer == src:
             session.on_frame(frame, rssi, now)
+        elif session is None and frame.type == P.OFFER and dst == self.mac:
+            self._on_offer(frame, src)
         # anything else belongs to another transfer: discard
+
+    # -- transfers ---------------------------------------------------------
+    def busy(self):
+        return any(not s.done.is_set() for s in self.sessions.values())
+
+    def _on_offer(self, frame, src):
+        try:
+            offer = P.Offer.unpack(frame.payload)
+        except struct.error:
+            return
+        busy = self.busy()
+        receiver = Receiver(self, frame.session, src, offer)
+        self.sessions[receiver.id] = receiver
+        if busy:
+            receiver.decide(False, "busy")
+        elif self.accept_mode == "always":
+            receiver.decide(True)
+        elif self.accept_mode == "never":
+            receiver.decide(False, "declined")
+        # "ask": stays pending until respond() is called
+
+    def respond(self, session_id, accept):
+        """Accept or reject a pending offer. Must run on the node thread."""
+        session = self.sessions.get(session_id)
+        if not isinstance(session, Receiver) or session.state != "pending":
+            return False
+        session.decide(accept)
+        return True
+
+    def send_file(self, path, target):
+        """Offer a file to a peer. Must run on the node thread (use call())."""
+        peer = self.find_peer(target)
+        session_id = random.getrandbits(32)
+        while session_id in self.sessions:
+            session_id = random.getrandbits(32)
+        sender = Sender(self, session_id, peer.mac, path)
+        self.sessions[session_id] = sender
+        return sender
 
     # -- helpers -----------------------------------------------------------
     def send(self, type_, session, seq, payload, dst, rate=None):

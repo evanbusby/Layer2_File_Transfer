@@ -1,0 +1,30 @@
+import os
+
+from l2ft.node import Node
+
+from .conftest import wait_for
+
+A, B = "02:00:00:00:00:0a", "02:00:00:00:00:0b"
+
+
+def make_nodes(medium, tmp_path, accept_mode="always"):
+    a = Node(medium.radio(A), "alice", str(tmp_path / "a")).start()
+    b = Node(medium.radio(B), "bob", str(tmp_path / "b"), accept_mode).start()
+    os.makedirs(tmp_path / "b", exist_ok=True)
+    assert wait_for(lambda: B in a.peers)
+    return a, b
+
+
+def send(a, path, target="bob", timeout=30):
+    session = a.call(lambda: a.send_file(str(path), target))
+    assert session.done.wait(timeout), "transfer did not finish"
+    return session.result
+
+
+def test_offer_rejected(medium, tmp_path):
+    a, b = make_nodes(medium, tmp_path, accept_mode="never")
+    (tmp_path / "f.txt").write_bytes(b"hello")
+    ok, message = send(a, tmp_path / "f.txt")
+    assert not ok and "declined" in message
+    a.stop()
+    b.stop()
