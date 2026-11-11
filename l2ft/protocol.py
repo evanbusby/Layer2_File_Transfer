@@ -25,6 +25,8 @@ PEER_EXPIRY = 5.0        # s of silence before a peer is forgotten
 OFFER_TIMEOUT = 0.2      # s to wait for ACCEPT/REJECT before resending OFFER
 OFFER_RETRIES = 5        # OFFER resends before "host unreachable"
 CHUNK_SIZE = 256         # bytes per chunk
+SACK_EVERY = 16          # receiver sends a SACK every 16 new chunks...
+SACK_INTERVAL = 0.05     # ...or every 50 ms, whichever comes first
 LINGER = 10.0            # s a closed receiver keeps answering resent OFFER/FIN
 
 # --- message types --------------------------------------------------------

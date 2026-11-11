@@ -123,6 +123,14 @@ class Receiver(Session):
         self.name = os.path.basename(offer.name.replace("\\", "/")) or "received-file"
         self.state = "pending"
         self.reply = None        # our ACCEPT/REJECT, repeated if the OFFER is resent
+        self.fin_ack = None      # our FIN-ACK, repeated if the FIN is resent
+        self.file = None
+        self.path = None
+        self.received = bytearray(offer.num_chunks)
+        self.count = 0
+        self.new_since_sack = 0
+        self.last_sack = 0.0
+        self.last_progress = 0.0
 
     def decide(self, accept, reason="declined"):
         if self.state != "pending":
@@ -139,11 +147,85 @@ class Receiver(Session):
             self.finish(False, f"offer rejected ({reason})", linger=P.LINGER)
 
     def prepare(self):
-        pass
+        """Create <name>.part with the final size; chunks are written in place."""
+        os.makedirs(self.node.download_dir, exist_ok=True)
+        self.part = os.path.join(self.node.download_dir, self.name + ".part")
+        self.file = open(self.part, "w+b")
+        self.file.truncate(self.offer.size)
+        self.last_sack = time.monotonic()
 
     def handle(self, frame, now):
         if frame.type == P.OFFER and self.reply:
             self.send(*self.reply)
+        elif frame.type == P.DATA and self.state == "receiving":
+            self.on_data(frame.payload, now)
+        elif frame.type == P.FIN:
+            if self.fin_ack:
+                self.send(P.FIN_ACK, self.fin_ack)     # our FIN-ACK was lost
+            elif self.state == "receiving" and self.count == self.offer.num_chunks:
+                self.on_fin()
+
+    def on_data(self, payload, now):
+        # a DATA frame carries one or more consecutive chunks
+        chunk, data = P.unpack_data(payload)
+        size = self.offer.chunk_size
+        for pos in range(0, len(data), size):
+            if chunk >= self.offer.num_chunks:
+                break
+            if not self.received[chunk]:          # duplicates are ignored
+                self.file.seek(chunk * size)
+                self.file.write(data[pos:pos + size])
+                self.received[chunk] = 1
+                self.count += 1
+                self.new_since_sack += 1
+            chunk += 1
+        complete = self.count == self.offer.num_chunks
+        if self.new_since_sack >= P.SACK_EVERY or complete:
+            self.send_sack(now)
+        if now - self.last_progress > 0.25 or complete:
+            self.last_progress = now
+            self.emit(event="progress", done=self.count, total=self.offer.num_chunks)
+
+    def send_sack(self, now):
+        self.send(P.SACK, P.pack_sack(self.received))
+        self.new_since_sack = 0
+        self.last_sack = now
+
+    def tick(self, now):
+        if self.state == "receiving" and now - self.last_sack >= P.SACK_INTERVAL:
+            self.send_sack(now)
+
+    def on_fin(self):
+        self.file.flush()
+        self.file.seek(0)
+        digest = hashlib.sha256()
+        for block in iter(lambda: self.file.read(1 << 20), b""):
+            digest.update(block)
+        ok = digest.digest() == self.offer.sha256
+        if ok:
+            self.file.close()
+            self.path = self.free_path()
+            os.replace(self.part, self.path)
+        self.fin_ack = P.pack_fin_ack(ok, digest.digest())
+        self.send(P.FIN_ACK, self.fin_ack)
+        if ok:
+            self.finish(True, f"received {self.path}", linger=P.LINGER)
+        else:
+            self.finish(False, "SHA-256 mismatch, file discarded", linger=P.LINGER)
+
+    def free_path(self):
+        base, ext = os.path.splitext(os.path.join(self.node.download_dir, self.name))
+        path, n = base + ext, 1
+        while os.path.exists(path):
+            path, n = f"{base} ({n}){ext}", n + 1
+        return path
+
+    def on_close(self):
+        if self.file:
+            self.file.close()
+        if self.path is None and self.file and os.path.exists(self.part):
+            os.remove(self.part)                 # incomplete transfer
 
     def info(self):
-        return dict(super().info(), file=self.name, size=self.offer.size)
+        return dict(super().info(), file=self.name, size=self.offer.size,
+                    done=self.count, total=self.offer.num_chunks)
