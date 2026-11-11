@@ -88,6 +88,24 @@ class Sender(Session):
         self.offers_sent = 0
         self.next_offer = 0.0
 
+        n = self.offer.num_chunks
+        self.acked = bytearray(n)
+        self.acked_count = 0
+        self.base = 0                 # every chunk below this is confirmed
+        self.next_new = 0             # next chunk never sent
+        self.inflight = {}            # chunk -> time last sent (oldest first)
+        self.sent_at = [0.0] * n
+        self.sends = [0] * n
+        self.resend = []              # chunks waiting to be resent
+        self.window = P.WINDOW
+        self.per_frame = P.CHUNKS_PER_FRAME
+        self.rate = None
+        self.srtt, self.rttvar, self.rto = None, 0.0, P.RTO_INITIAL
+        self.fins_sent = 0
+        self.next_fin = 0.0
+        self.last_progress = 0.0
+
+    # -- timers --------------------------------------------------------------
     def tick(self, now):
         if self.state == "offering" and now >= self.next_offer:
             if self.offers_sent > P.OFFER_RETRIES:
@@ -96,7 +114,28 @@ class Sender(Session):
             self.offers_sent += 1
             self.next_offer = now + P.OFFER_TIMEOUT
             self.send(P.OFFER, self.offer.pack())
+        elif self.state == "sending":
+            self.check_timeouts(now)
+            self.fill_window(now)
+        elif self.state == "finishing" and now >= self.next_fin:
+            if self.fins_sent > P.FIN_RETRIES:
+                self.finish(False, "no FIN-ACK from peer")
+            else:
+                self.send_fin(now)
 
+    def check_timeouts(self, now):
+        """Resend chunks unconfirmed for longer than the RTO (e.g. lost SACK)."""
+        expired = False
+        for chunk, sent in self.inflight.items():
+            if now - sent <= self.rto:
+                break                               # the rest were sent later
+            if chunk not in self.resend:
+                self.resend.append(chunk)
+                expired = True
+        if expired:
+            self.rto = min(P.RTO_MAX, self.rto * 2)   # back off
+
+    # -- frames --------------------------------------------------------------
     def handle(self, frame, now):
         if self.state == "offering":
             if frame.type == P.ACCEPT:
@@ -105,15 +144,104 @@ class Sender(Session):
                 self.start_sending(now)
             elif frame.type == P.REJECT:
                 self.finish(False, "rejected: " + frame.payload.decode(errors="replace"))
+        elif self.state == "sending" and frame.type == P.SACK:
+            self.on_sack(frame.payload, now)
+        elif self.state == "finishing" and frame.type == P.FIN_ACK:
+            ok, digest = P.unpack_fin_ack(frame.payload)
+            if ok and digest == self.offer.sha256:
+                self.finish(True, "sent, SHA-256 verified by peer")
+            else:
+                self.finish(False, "peer reported a SHA-256 mismatch")
 
+    # -- sending -------------------------------------------------------------
     def start_sending(self, now):
-        pass
+        if self.offer.num_chunks == 0:
+            self.send_fin(now)
+        else:
+            self.fill_window(now)
+
+    def next_run(self):
+        """Chunks for the next DATA frame: resends first, then new chunks."""
+        while self.resend:
+            run = [self.resend.pop(0)]
+            if self.acked[run[0]]:
+                continue
+            while (self.resend and len(run) < self.per_frame
+                   and self.resend[0] == run[-1] + 1):
+                run.append(self.resend.pop(0))
+            return run
+        room = self.window - len(self.inflight)
+        count = min(self.per_frame, room, self.offer.num_chunks - self.next_new)
+        if count <= 0:
+            return []
+        self.next_new += count
+        return list(range(self.next_new - count, self.next_new))
+
+    def fill_window(self, now):
+        for _ in range(64):          # bounded, so incoming SACKs keep flowing
+            run = self.next_run()
+            if not run:
+                return
+            self.file.seek(run[0] * self.offer.chunk_size)
+            data = self.file.read(len(run) * self.offer.chunk_size)
+            self.send(P.DATA, P.pack_data(run[0], data), self.rate)
+            for chunk in run:
+                self.inflight.pop(chunk, None)
+                self.inflight[chunk] = now
+                self.sent_at[chunk] = now
+                self.sends[chunk] += 1
+
+    def on_sack(self, payload, now):
+        lowest, above = P.unpack_sack(payload)
+        n = self.offer.num_chunks
+        newest = 0.0
+        for chunk in list(range(self.base, min(lowest, n))) + [c for c in above if c < n]:
+            if not self.acked[chunk]:
+                self.acked[chunk] = 1
+                self.acked_count += 1
+                self.inflight.pop(chunk, None)
+                if self.sends[chunk] == 1:             # Karn: no resent chunks
+                    newest = max(newest, self.sent_at[chunk])
+        self.base = max(self.base, min(lowest, n))
+        if newest:
+            self.update_rto(now - newest)
+        # a missing chunk sent before one that arrived was lost: resend it now
+        above = [c for c in above if c < n]
+        if above:
+            horizon = self.sent_at[above[-1]]
+            for chunk in range(lowest, above[-1]):
+                if (not self.acked[chunk] and chunk in self.inflight
+                        and self.sent_at[chunk] < horizon and chunk not in self.resend):
+                    self.resend.append(chunk)
+        if now - self.last_progress > 0.25:
+            self.last_progress = now
+            self.emit(event="progress", done=self.acked_count, total=n)
+        if self.acked_count == n:
+            self.send_fin(now)
+        else:
+            self.fill_window(now)
+
+    def update_rto(self, rtt):
+        """RFC 6298 estimator, clamped to [20 ms, 1 s]."""
+        if self.srtt is None:
+            self.srtt, self.rttvar = rtt, rtt / 2
+        else:
+            self.rttvar = 0.75 * self.rttvar + 0.25 * abs(self.srtt - rtt)
+            self.srtt = 0.875 * self.srtt + 0.125 * rtt
+        self.rto = max(P.RTO_MIN, min(P.RTO_MAX, self.srtt + 4 * self.rttvar))
+
+    def send_fin(self, now):
+        self.state = "finishing"
+        self.fins_sent += 1
+        self.next_fin = now + max(self.rto, 0.2)
+        self.send(P.FIN, self.offer.sha256)
 
     def on_close(self):
         self.file.close()
 
     def info(self):
-        return dict(super().info(), file=self.offer.name, size=self.offer.size)
+        return dict(super().info(), file=self.offer.name, size=self.offer.size,
+                    done=self.acked_count, total=self.offer.num_chunks)
 
 
 class Receiver(Session):

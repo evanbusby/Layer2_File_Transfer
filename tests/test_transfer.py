@@ -28,3 +28,27 @@ def test_offer_rejected(medium, tmp_path):
     assert not ok and "declined" in message
     a.stop()
     b.stop()
+
+
+def test_transfer(medium, tmp_path):
+    a, b = make_nodes(medium, tmp_path)
+    data = os.urandom(200_000)
+    (tmp_path / "photo.jpg").write_bytes(data)
+    ok, message = send(a, tmp_path / "photo.jpg")
+    assert ok, message
+    assert (tmp_path / "b" / "photo.jpg").read_bytes() == data
+    a.stop()
+    b.stop()
+
+
+def test_transfer_with_loss_and_corruption(medium, tmp_path):
+    a, b = make_nodes(medium, tmp_path)
+    medium.loss, medium.corrupt = 0.15, 0.05     # 15% dropped, 5% bit flips
+    data = os.urandom(100_000)
+    (tmp_path / "data.csv").write_bytes(data)
+    ok, message = send(a, tmp_path / "data.csv")
+    assert ok, message
+    assert (tmp_path / "b" / "data.csv").read_bytes() == data
+    assert b.bad_frames > 0                      # corrupted frames were dropped
+    a.stop()
+    b.stop()
