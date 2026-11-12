@@ -58,6 +58,7 @@ class Node:
         return self
 
     def stop(self):
+        self.call(lambda: [s.abort("peer shut down") for s in list(self.sessions.values())])
         self.running = False
         self.thread.join()
         self.radio.close()
@@ -102,6 +103,8 @@ class Node:
             self.peers = {mac: p for mac, p in self.peers.items()
                           if now - p.last_seen <= P.PEER_EXPIRY}
             for session in list(self.sessions.values()):
+                if not session.done.is_set():
+                    session.check_peer(now)
                 if not session.done.is_set():
                     session.tick(now)
                 elif now >= session.remove_at:

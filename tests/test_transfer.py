@@ -52,3 +52,19 @@ def test_transfer_with_loss_and_corruption(medium, tmp_path):
     assert b.bad_frames > 0                      # corrupted frames were dropped
     a.stop()
     b.stop()
+
+
+def test_peer_walks_away(medium, tmp_path, monkeypatch):
+    from l2ft import protocol as P
+    monkeypatch.setattr(P, "PING_AFTER", 0.1)
+    monkeypatch.setattr(P, "DEAD_AFTER", 0.5)
+    a, b = make_nodes(medium, tmp_path)
+    (tmp_path / "big.bin").write_bytes(os.urandom(3_000_000))
+    session = a.call(lambda: a.send_file(str(tmp_path / "big.bin"), "bob"))
+    assert wait_for(lambda: session.state == "sending")
+    medium.loss = 1.0                            # out of range
+    assert session.done.wait(5)
+    ok, message = session.result
+    assert not ok and "peer gone" in message
+    a.stop()
+    b.stop()

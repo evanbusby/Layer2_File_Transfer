@@ -29,6 +29,7 @@ class Session:
         self.seq = 0
         self.rssi = None
         self.last_heard = time.monotonic()
+        self.pings = 0
         self.result = None            # (ok, message) once finished
         self.done = threading.Event()
         self.remove_at = 0.0          # when the node may forget this session
@@ -40,9 +41,36 @@ class Session:
 
     def on_frame(self, frame, rssi, now):
         self.last_heard = now
+        self.pings = 0
         if rssi is not None:
             self.rssi = rssi
-        self.handle(frame, now)
+        if frame.type == P.PING:
+            if frame.payload == b"\x00":
+                self.send(P.PING, b"\x01")           # answer the request
+        elif frame.type == P.ABORT:
+            if not self.done.is_set():
+                self.finish(False, "peer aborted: " + frame.payload.decode(errors="replace"))
+        else:
+            self.handle(frame, now)
+
+    def check_peer(self, now):
+        """Peer departure: PING after 1 s of silence, give up after 10 s."""
+        if self.state not in ("sending", "finishing", "receiving"):
+            self.last_heard = now                    # not expecting traffic
+            return
+        silence = now - self.last_heard
+        if silence >= P.DEAD_AFTER:
+            self.send(P.ABORT, b"timeout")
+            self.finish(False, f"peer gone: nothing heard for {P.DEAD_AFTER:g} s, "
+                               "transfer not completed")
+        elif self.pings < P.MAX_PINGS and silence >= P.PING_AFTER * (self.pings + 1):
+            self.pings += 1
+            self.send(P.PING, b"\x00")
+
+    def abort(self, reason):
+        if not self.done.is_set():
+            self.send(P.ABORT, reason.encode())
+            self.finish(False, reason)
 
     def emit(self, **event):
         event["session"] = self.id

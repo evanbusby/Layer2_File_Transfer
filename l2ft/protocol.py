@@ -32,6 +32,9 @@ RTO_MIN, RTO_MAX = 0.02, 1.0
 FIN_RETRIES = 10
 SACK_EVERY = 16          # receiver sends a SACK every 16 new chunks...
 SACK_INTERVAL = 0.05     # ...or every 50 ms, whichever comes first
+PING_AFTER = 1.0         # s of silence before PINGing the peer (then every 1 s)
+MAX_PINGS = 5
+DEAD_AFTER = 10.0        # s of silence before the peer is declared gone
 LINGER = 10.0            # s a closed receiver keeps answering resent OFFER/FIN
 
 # --- message types --------------------------------------------------------
