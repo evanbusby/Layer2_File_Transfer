@@ -25,8 +25,12 @@ PEER_EXPIRY = 5.0        # s of silence before a peer is forgotten
 OFFER_TIMEOUT = 0.2      # s to wait for ACCEPT/REJECT before resending OFFER
 OFFER_RETRIES = 5        # OFFER resends before "host unreachable"
 CHUNK_SIZE = 256         # bytes per chunk
-WINDOW = 64              # max chunks in flight (sent, not yet confirmed)
-CHUNKS_PER_FRAME = 4     # consecutive chunks packed into one DATA frame
+# Rate adaptation levels, most robust first:
+# (chunks per DATA frame, window W = max chunks in flight, bit rate in Mbit/s)
+LEVELS = [(1, 8, 1.0), (1, 16, 2.0), (2, 32, 5.5), (4, 64, 11.0), (4, 128, 24.0), (5, 256, 54.0)]
+START_LEVEL = 3
+LOSS_HIGH = 0.20         # loss above this over a window -> step down
+LOSS_LOW = 0.02          # loss below this -> step up
 RTO_INITIAL = 0.2        # retransmission timeout before any RTT sample (s)
 RTO_MIN, RTO_MAX = 0.02, 1.0
 FIN_RETRIES = 10

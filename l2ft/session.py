@@ -125,9 +125,8 @@ class Sender(Session):
         self.sent_at = [0.0] * n
         self.sends = [0] * n
         self.resend = []              # chunks waiting to be resent
-        self.window = P.WINDOW
-        self.per_frame = P.CHUNKS_PER_FRAME
-        self.rate = None
+        self.delivered = self.lost = 0   # chunk counts for rate adaptation
+        self.set_level(P.START_LEVEL)
         self.srtt, self.rttvar, self.rto = None, 0.0, P.RTO_INITIAL
         self.fins_sent = 0
         self.next_fin = 0.0
@@ -158,10 +157,43 @@ class Sender(Session):
             if now - sent <= self.rto:
                 break                               # the rest were sent later
             if chunk not in self.resend:
-                self.resend.append(chunk)
+                self.mark_lost(chunk)
                 expired = True
         if expired:
             self.rto = min(P.RTO_MAX, self.rto * 2)   # back off
+            self.adapt()
+
+    def mark_lost(self, chunk):
+        self.resend.append(chunk)
+        self.lost += 1
+
+    # -- rate adaptation -----------------------------------------------------
+    def set_level(self, level):
+        self.level = level
+        self.per_frame, self.window, self.rate = P.LEVELS[level]
+
+    def adapt(self):
+        """After each window of chunks, step the frame size, window and bit
+        rate down if loss > 20 %, up if loss < 2 %. A weak RSSI caps the level."""
+        if self.delivered + self.lost < self.window:
+            return
+        loss = self.lost / (self.delivered + self.lost)
+        self.delivered = self.lost = 0
+        level = self.level
+        if loss > P.LOSS_HIGH:
+            level -= 1
+        elif loss < P.LOSS_LOW:
+            level += 1
+        if self.rssi is not None and self.rssi < -80:
+            level = min(level, 1)
+        elif self.rssi is not None and self.rssi < -70:
+            level = min(level, 3)
+        level = max(0, min(level, len(P.LEVELS) - 1))
+        if level != self.level:
+            self.set_level(level)
+            self.emit(event="rate", loss=round(loss, 3), rssi=self.rssi,
+                      frame_bytes=self.per_frame * self.offer.chunk_size,
+                      window=self.window, rate=self.rate)
 
     # -- frames --------------------------------------------------------------
     def handle(self, frame, now):
@@ -228,6 +260,7 @@ class Sender(Session):
                 self.acked[chunk] = 1
                 self.acked_count += 1
                 self.inflight.pop(chunk, None)
+                self.delivered += 1
                 if self.sends[chunk] == 1:             # Karn: no resent chunks
                     newest = max(newest, self.sent_at[chunk])
         self.base = max(self.base, min(lowest, n))
@@ -240,7 +273,8 @@ class Sender(Session):
             for chunk in range(lowest, above[-1]):
                 if (not self.acked[chunk] and chunk in self.inflight
                         and self.sent_at[chunk] < horizon and chunk not in self.resend):
-                    self.resend.append(chunk)
+                    self.mark_lost(chunk)
+        self.adapt()
         if now - self.last_progress > 0.25:
             self.last_progress = now
             self.emit(event="progress", done=self.acked_count, total=n)

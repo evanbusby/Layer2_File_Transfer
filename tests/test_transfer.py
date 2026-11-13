@@ -68,3 +68,21 @@ def test_peer_walks_away(medium, tmp_path, monkeypatch):
     assert not ok and "peer gone" in message
     a.stop()
     b.stop()
+
+
+def test_rate_adapts_to_loss(medium, tmp_path, monkeypatch):
+    from l2ft import protocol as P
+    monkeypatch.setattr(P, "OFFER_RETRIES", 30)    # get the OFFER through
+    a, b = make_nodes(medium, tmp_path)
+    (tmp_path / "f.bin").write_bytes(os.urandom(50_000))
+    medium.loss = 0.4
+    levels = []
+    def start():
+        session = a.send_file(str(tmp_path / "f.bin"), "bob")
+        session.listeners.append(lambda e: e["event"] == "rate" and levels.append(session.level))
+        return session
+    session = a.call(start)
+    assert session.done.wait(60) and session.result[0], session.result
+    assert levels and min(levels) < P.START_LEVEL
+    a.stop()
+    b.stop()
