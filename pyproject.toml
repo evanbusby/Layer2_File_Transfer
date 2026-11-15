@@ -10,6 +10,7 @@ requires-python = ">=3.9"
 dependencies = ["scapy>=2.5"]
 
 [project.scripts]
+l2ft = "l2ft.cli:main"
 l2ft-daemon = "l2ft.daemon:main"
 
 [tool.setuptools]
