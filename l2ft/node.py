@@ -15,6 +15,7 @@
 #                on the node thread, so no other locking is needed.
 # ==============================================================================
 
+import logging
 import queue
 import random
 import struct
@@ -26,6 +27,7 @@ from . import protocol as P
 from .session import Receiver, Sender
 
 BROADCAST = "ff:ff:ff:ff:ff:ff"
+log = logging.getLogger("l2ft")
 
 
 @dataclass
@@ -140,6 +142,10 @@ class Node:
         busy = self.busy()
         receiver = Receiver(self, frame.session, src, offer)
         self.sessions[receiver.id] = receiver
+        who = self.peers[src].nickname if src in self.peers else src
+        log.info("offer %08x from %s: %s (%d bytes)", receiver.id, who, offer.name, offer.size)
+        if self.accept_mode == "ask" and not busy:
+            log.info("  -> run 'l2ft accept %08x' or 'l2ft reject %08x'", receiver.id, receiver.id)
         if busy:
             receiver.decide(False, "busy")
         elif self.accept_mode == "always":

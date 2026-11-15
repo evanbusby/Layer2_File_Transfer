@@ -9,5 +9,8 @@ description = "Layer-2 Wi-Fi File Transfer over raw 802.11 frames"
 requires-python = ">=3.9"
 dependencies = ["scapy>=2.5"]
 
+[project.scripts]
+l2ft-daemon = "l2ft.daemon:main"
+
 [tool.setuptools]
 packages = ["l2ft"]

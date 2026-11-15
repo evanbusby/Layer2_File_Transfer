@@ -13,11 +13,14 @@
 # ==============================================================================
 
 import hashlib
+import logging
 import os
 import threading
 import time
 
 from . import protocol as P
+
+log = logging.getLogger("l2ft")
 
 
 class Session:
@@ -84,6 +87,7 @@ class Session:
         self.result = (ok, message)
         self.remove_at = time.monotonic() + linger
         self.on_close()
+        log.info("%s %08x with %s: %s", type(self).__name__.lower(), self.id, self.peer, message)
         self.done.set()
         self.emit(event="finished", ok=ok, message=message)
 
