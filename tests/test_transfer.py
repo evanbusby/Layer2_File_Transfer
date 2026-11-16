@@ -1,4 +1,5 @@
 import os
+import time
 
 from l2ft.node import Node
 
@@ -84,5 +85,17 @@ def test_rate_adapts_to_loss(medium, tmp_path, monkeypatch):
     session = a.call(start)
     assert session.done.wait(60) and session.result[0], session.result
     assert levels and min(levels) < P.START_LEVEL
+    a.stop()
+    b.stop()
+
+
+def test_user_takes_time_to_accept(medium, tmp_path):
+    a, b = make_nodes(medium, tmp_path, accept_mode="ask")
+    (tmp_path / "f.txt").write_bytes(b"hello bob")
+    session = a.call(lambda: a.send_file(str(tmp_path / "f.txt"), "bob"))
+    time.sleep(2)                     # longer than the 5 OFFER retries
+    assert not session.done.is_set()
+    assert b.call(lambda: b.respond(session.id, True))
+    assert session.done.wait(5) and session.result[0], session.result
     a.stop()
     b.stop()

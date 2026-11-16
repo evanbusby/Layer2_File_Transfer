@@ -58,7 +58,7 @@ class Session:
 
     def check_peer(self, now):
         """Peer departure: PING after 1 s of silence, give up after 10 s."""
-        if self.state not in ("sending", "finishing", "receiving"):
+        if not self.watching():
             self.last_heard = now                    # not expecting traffic
             return
         silence = now - self.last_heard
@@ -69,6 +69,10 @@ class Session:
         elif self.pings < P.MAX_PINGS and silence >= P.PING_AFTER * (self.pings + 1):
             self.pings += 1
             self.send(P.PING, b"\x00")
+
+    def watching(self):
+        """Whether the peer is expected to be talking to us right now."""
+        return self.state in ("sending", "finishing", "receiving")
 
     def abort(self, reason):
         if not self.done.is_set():
@@ -119,6 +123,7 @@ class Sender(Session):
         self.state = "offering"
         self.offers_sent = 0
         self.next_offer = 0.0
+        self.peer_deciding = False    # receiver got the OFFER, its user is deciding
 
         n = self.offer.num_chunks
         self.acked = bytearray(n)
@@ -136,9 +141,23 @@ class Sender(Session):
         self.next_fin = 0.0
         self.last_progress = 0.0
 
+    def watching(self):
+        return super().watching() or (self.state == "offering" and self.peer_deciding)
+
+    def on_frame(self, frame, rssi, now):
+        if self.state == "offering" and frame.type == P.PING:
+            self.peer_deciding = True
+        super().on_frame(frame, rssi, now)
+
     # -- timers --------------------------------------------------------------
     def tick(self, now):
-        if self.state == "offering" and now >= self.next_offer:
+        if self.state == "offering" and self.peer_deciding:
+            # keep the OFFER alive at a slow pace so a lost ACCEPT is repeated;
+            # departure of the peer is handled by check_peer()
+            if now >= self.next_offer:
+                self.next_offer = now + 1.0
+                self.send(P.OFFER, self.offer.pack())
+        elif self.state == "offering" and now >= self.next_offer:
             if self.offers_sent > P.OFFER_RETRIES:
                 self.finish(False, "host unreachable")
                 return
@@ -202,7 +221,7 @@ class Sender(Session):
     # -- frames --------------------------------------------------------------
     def handle(self, frame, now):
         if self.state == "offering":
-            if frame.type == P.ACCEPT:
+            if frame.type in (P.ACCEPT, P.SACK):     # SACK: our ACCEPT was lost
                 self.state = "sending"
                 self.emit(event="accepted")
                 self.start_sending(now)
@@ -316,6 +335,8 @@ class Receiver(Session):
         self.offer = offer
         self.name = os.path.basename(offer.name.replace("\\", "/")) or "received-file"
         self.state = "pending"
+        self.created = time.monotonic()
+        self.next_keepalive = self.created + 0.1   # before the sender's first retry
         self.reply = None        # our ACCEPT/REJECT, repeated if the OFFER is resent
         self.fin_ack = None      # our FIN-ACK, repeated if the FIN is resent
         self.file = None
@@ -385,9 +406,19 @@ class Receiver(Session):
         self.new_since_sack = 0
         self.last_sack = now
 
+    def watching(self):
+        return super().watching() or self.state == "pending"
+
     def tick(self, now):
         if self.state == "receiving" and now - self.last_sack >= P.SACK_INTERVAL:
             self.send_sack(now)
+        elif self.state == "pending":
+            # the user has not answered yet: tell the sender to keep waiting
+            if now - self.created >= P.DECISION_TIMEOUT:
+                self.decide(False, "no answer")
+            elif now >= self.next_keepalive:
+                self.next_keepalive = now + P.KEEPALIVE
+                self.send(P.PING, b"\x00")
 
     def on_fin(self):
         self.file.flush()
